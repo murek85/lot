@@ -185,3 +185,21 @@ test('komunikacja miejska: odświeżenie tych samych torowisk nie kasuje tramwaj
 	sim.setTracks(lines());
 	assert.equal(sim.trams.length, n);
 });
+
+test('maszyny rolnicze: kombajn w żniwa jeździ pasami po polu i nie wyjeżdża za miedzę', async () => {
+	const { HarvestSim, machineTargets } = await import('../src/traffic/harvest.js');
+	assert.equal(machineTargets(210, 13, false).combine, 6);
+	assert.equal(machineTargets(210, 13, true).combine, 0);
+	assert.equal(machineTargets(150, 13, false).combine, 0);
+	// pole 600 × 600 m wokół środka
+	const sim = new HarvestSim({ groundAt: () => 0, coverAt: (x, z) => (Math.abs(x) < 300 && Math.abs(z) < 300 ? 'crop' : 'grass'), radius: 300 });
+	sim.targets = { combine: 3, tractor: 0 };
+	let turned = false;
+	for (let t = 0; t < 2000; t++) {
+		sim.step(0.5, { x: 0, z: 0 });
+		turned ||= sim.machines.some((m) => m.turn > 0);
+		for (const m of sim.machines) assert.ok(Math.abs(m.x) < 310 && Math.abs(m.z) < 310, 'na polu (nawrót najwyżej kilka metrów za miedzą)');
+	}
+	assert.ok(sim.machines.length > 0 && turned, 'jeździ i zawraca');
+	assert.equal(sim.dust(3).length, sim.machines.length * 6);
+});

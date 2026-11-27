@@ -9,7 +9,7 @@ const SURFACE = {
 	compacted: 3, fine_gravel: 3, gravel: 3, pebblestone: 3, ground: 4, dirt: 4, sand: 4, earth: 4, grass: 4, unpaved: 4, mud: 4, wood: 1,
 };
 /** Rodzaje źródeł dymu (src/smoke.js): komin przemysłowy, chłodnia (para), komin domu. */
-export const SMOKE = { chimney: 0, steam: 1, house: 2 };
+export const SMOKE = { chimney: 0, steam: 1, house: 2, dust: 3 };
 // Budynki: 0 dom, 1 blok, 2 gospodarczy/garaż, 3 przemysł/magazyn, 4 usługi/handel, 5 publiczny (szkoła, urząd),
 // 6 kościół, 7 inny, 8 stadion / trybuna (beton bez okien)
 const BUILDING = {

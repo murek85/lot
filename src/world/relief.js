@@ -1,7 +1,7 @@
 // Zgrubne okno rzeźby wokół kamery dla cieni terenu otwartego świata (src/world/chunkview.js – rayShadow, cavity):
 // tekstura RG (połowa precyzji) o boku SIZE metrów, adresowana w kółko (RepeatWrapping, uv = xz / SIZE), jak okno
 // gruntu drzew 3D (src/world/window.js), ale ~10 razy większe i rzadsze: cienie gór sięgają kilku kilometrów.
-// Kanały: R – gęstość lasu (z rastra pokrycia kafla), G – wysokość terenu względem `base`, B – 1, gdy piksel ma dane
+// Kanały: R – gęstość lasu (z rastra pokrycia kafla; woda: −1), G – wysokość terenu względem `base`, B – 1, gdy piksel ma dane
 // (bez kafla – 0: shader pomija go, zamiast widzieć teren na poziomie `base`), A – wysokość wygładzona w promieniu
 // ~500 m względem `base` (poziom okolicy: dna dolin leżą pod nim – tam zbiera się poranna mgła, src/post.js).
 // Dane z kafli bliskich
@@ -32,7 +32,7 @@ function forestAt(ch, x, z) {
 	const k = j * R + i;
 	// na wodzie bez drzew (jak w oknie gruntu, src/world/window.js: forestDensity)
 	const W = (q) => c[q] === COVER.water;
-	if (W(Math.round(v) * R + Math.round(u))) return 0;
+	if (W(Math.round(v) * R + Math.round(u))) return -1; // woda: −1 (mgła nad wodą, src/post.js; cienie biorą tylko dodatnie)
 	if (W(k) + W(k + 1) + W(k + R) + W(k + R + 1) >= 2 && F(k) + F(k + 1) + F(k + R) + F(k + R + 1) <= 1) return 0;
 	return (F(k) * (1 - a) + F(k + 1) * a) * (1 - b) + (F(k + R) * (1 - a) + F(k + R + 1) * a) * b;
 }

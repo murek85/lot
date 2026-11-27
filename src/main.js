@@ -65,6 +65,9 @@ import { createPeopleView } from './fauna/peopleview.js';
 import { AnimalSim, createAnimalView, animalWeights } from './fauna/animals.js';
 import { AirSim, createAirView, airTargets } from './traffic/air.js';
 import { BoatSim, createBoatView, boatTargets } from './traffic/boats.js';
+import { HarvestSim, createHarvestView, machineTargets } from './traffic/harvest.js';
+import { SMOKE } from './gen/osmtags.js';
+import { WingVapour } from './plane/vapour.js';
 import { TransitSim, createTransitView } from './traffic/transit.js';
 import { weatherById, seasonWeather, effectiveWind, windVector, windFrom, turbulence, lightning, flashAt, valleyFog } from './weather/weather.js';
 import { stallAmount } from './audio/mix.js';
@@ -252,6 +255,12 @@ async function start() {
 	const boatSim = new BoatSim({ groundAt: (x, z) => terrain.meshHeightAt(x, z), coverAt });
 	const boats = { sim: boatSim, view: createBoatView(boatSim, atmo, clouds, plane) };
 	scene.add(...boats.view.objects);
+	// kombajny w żniwa i traktory przy orce, z kurzem (src/traffic/harvest.js)
+	const harvestSim = new HarvestSim({ groundAt: (x, z) => terrain.meshHeightAt(x, z), coverAt });
+	const harvest = { sim: harvestSim, view: createHarvestView(harvestSim, atmo, clouds, plane) };
+	scene.add(...harvest.view.objects);
+	const vapour = new WingVapour(atmo); // smugi z końcówek skrzydeł przy ostrym manewrze
+	scene.add(vapour.sprite);
 	const transitSim = new TransitSim({ groundAt: (x, z) => terrain.meshHeightAt(x, z) });
 	const transit = { sim: transitSim, view: createTransitView(transitSim, atmo, clouds, plane), at: 0 };
 	scene.add(...transit.view.objects);
@@ -279,7 +288,8 @@ async function start() {
 	}
 	// fajerwerki w noc sylwestrową (src/fireworks.js) – też w nakładce
 	const fireworks = new Fireworks(atmo.u.pixelAngle);
-	const overlay = { scene: birdDots.scene, build: (d, p) => { birdDots.build(d, p); smoke.build(d, p, birdDots.scene); fireworks.build(d, p, birdDots.scene); air.view.build(d, p, birdDots.scene); } };
+	const dust = new SmokeSet(atmo, atmo.u.pixelAngle, 600); // kurz za maszynami (ruchome źródła)
+	const overlay = { scene: birdDots.scene, build: (d, p) => { birdDots.build(d, p); smoke.build(d, p, birdDots.scene); dust.build(d, p, birdDots.scene); fireworks.build(d, p, birdDots.scene); air.view.build(d, p, birdDots.scene); } };
 	/**
 	 * Końce pasów startowych z wczytanych kafli: odcinki pasów (przycięte do kafli) – koniec to punkt bez sąsiedniego
 	 * odcinka w promieniu 10 m; kierunek lądowania – do wnętrza pasa.
@@ -995,6 +1005,8 @@ async function start() {
 		for (const a of air.sim.agents) { a.x -= dx; a.z -= dz; if (a.cx !== undefined) { a.cx -= dx; a.cz -= dz; } }
 		air.sim.runways = []; air.runwaysAt = 0;
 		for (const b of boats.sim.boats) { b.x -= dx; b.z -= dz; }
+		for (const m of harvest.sim.machines) { m.x -= dx; m.z -= dz; }
+		vapour.shift(dx, dz);
 		transit.sim.trams.length = 0; transit.sim.tracks = []; transit.sim.stops = []; transit.at = 0; // torowiska od nowa w nowym układzie
 		for (const g of birds.sim.groups) {
 			g.x -= dx; g.z -= dz; g.tx -= dx; g.tz -= dz;
@@ -1226,6 +1238,8 @@ async function start() {
 			moonDir: moon, moonE: moonLux * MOON_SKY, lightDir: key, lightE: keyLight.set(keyE * keyTint[0], keyE * keyTint[1], keyE * keyTint[2]),
 			skyToEq, pixelAngle: (2 * Math.tan((camera.fov * Math.PI) / 360)) / renderer.domElement.height,
 		});
+		// spadające gwiazdy i zorza: noc astronomiczna (słońce > 12° pod horyzontem) i mało chmur
+		atmo.nightExtras(dt, Math.min(1, Math.max(0, (-0.1 - sun.y) / 0.1)) * Math.max(0, 1 - state.cover * 1.6), state.day);
 		let input = { roll: 0, pitch: 0, throttle: 0 };
 		if (game === 'flying' && mode !== 'free') {
 			input = {
@@ -1294,6 +1308,15 @@ async function start() {
 			bolt = flashAt(wx.strike.t, wx.strike.flickers, 3500);
 			if (wx.strike.t > 1.2) wx.strike = null;
 		}
+		// ciche błyski w chmurach (bez pioruna do ziemi) – w burzy co kilka sekund, w różnych miejscach nieba
+		if (W.storm && live && !wx.strike && !wx.glow && Math.random() < dt / 4) {
+			const b = Math.random() * Math.PI * 2, d = 4000 + Math.random() * 12000, top = clouds.u.base.value + 300 + Math.random() * 1500;
+			post.cloudFlashDir.value.set(Math.sin(b) * d, top - camera.position.y, -Math.cos(b) * d).normalize();
+			wx.glow = { t: 0, flickers: [0, 0.07 + Math.random() * 0.1, 0.25 + Math.random() * 0.2].slice(0, 2 + (Math.random() < 0.5)), distance: d };
+		}
+		let glow = 0;
+		if (wx.glow) { wx.glow.t += live ? dt : 0; glow = flashAt(wx.glow.t, wx.glow.flickers, wx.glow.distance) * 0.6; if (wx.glow.t > 1) wx.glow = null; }
+		post.cloudFlash.value = (Math.max(flash, glow) * 0.9) / renderer.toneMappingExposure;
 		while (wx.thunder.length && wx.thunder[0].at <= t) audio.event('thunder', wx.thunder.shift().distance);
 		const exposureNow = renderer.toneMappingExposure;
 		// błysk: jasność stała na ekranie niezależnie od ekspozycji (nocą nie oślepia bielą)
@@ -1323,6 +1346,16 @@ async function start() {
 		const golden = Math.min(1, Math.max(0, (sun.y + 0.02) / 0.06)) * (1 - Math.min(1, Math.max(0, (sun.y - 0.08) / 0.17)));
 		post.grade.value.setRGB(1 + 0.07 * golden, 1 + 0.01 * golden, 1 - 0.07 * golden);
 		post.saturation.value = 1.08 + 0.1 * golden;
+		// promienie przez prześwity: chmury częściowe (nie bezchmurnie, nie pełne zachmurzenie), słońce nad horyzontem
+		// szyba kabiny: krople w deszczu (po nim schną ~15 s), szron zimą rano i wysoko w mrozie
+		const inCockpit = game !== 'menu' && mode === 'cockpit';
+		const rainGlass = inCockpit && pr?.type === 'rain' ? pr.rate : 0;
+		post.glassRain.value = inCockpit ? Math.max(rainGlass, post.glassRain.value - dt / 15) : 0;
+		post.glassSpeed.value = flight.speed;
+		const frostGlass = env.season === 'winter' ? (state.hour < 10 ? 0.8 : 0.35) + (flight.y > 2500 ? 0.3 : 0) : flight.y > 4000 ? 0.4 : 0;
+		post.glassFrost.value = inCockpit ? Math.min(1, frostGlass) : 0;
+		const c = state.cover;
+		post.rays.value = Math.min(1, Math.max(0, (c - 0.12) / 0.15)) * Math.min(1, Math.max(0, (0.95 - c) / 0.15)) * Math.min(1, Math.max(0, sun.y / 0.04));
 		precip.update(game === 'paused' ? 0 : dt, camera, {
 			type: pr?.type ?? null, rate: pr?.rate ?? 0, wind: windNow, flash, bolt,
 			light: [0.5 * daylight, 0.53 * daylight, 0.58 * daylight].map((v) => v * (pr?.type === 'snow' ? 1.6 : 1)),
@@ -1440,6 +1473,8 @@ async function start() {
 		});
 		const simDt = game === 'paused' || game === 'loading' ? 0 : dt;
 		plane.update(flight, simDt, key, state.haze, rpm, controls, keyE, keyTint);
+		// wilgotność powietrza do smug: zachmurzenie, opad, mgła; mróz (zima) – smugi łatwiej
+		vapour.update(simDt, flight, Math.min(1, state.cover * 0.7 + (W.precip ? 0.4 : 0) + post.fog.value * 0.5 + (env.season === 'winter' ? 0.2 : 0)), plane.model);
 		if (game === 'menu') menuCamera(t);
 		else if (mode === 'plane') chase.update(flight, dt);
 		else if (mode === 'cockpit') cockpitCam.update(plane.model, flight, dt, t, rpm);
@@ -1471,6 +1506,12 @@ async function start() {
 			boats.sim.targets = cp.y - groundAt(cp.x, cp.z) < 1500 ? boatTargets(dd, sun.y) : { sail: 0, motor: 0, barge: 0 };
 			if (live) boats.sim.step(dt, { x: cp.x, z: cp.z });
 			boats.view.update(camera);
+			// maszyny rolnicze – z niska (do ~2 km nad ziemią), na sucho
+			harvest.sim.targets = cp.y - groundAt(cp.x, cp.z) < 2000 ? machineTargets(dd, hh, W.precip || wetness.value > 0.2) : { combine: 0, tractor: 0 };
+			if (live) harvest.sim.step(dt, { x: cp.x, z: cp.z });
+			harvest.view.update(camera);
+			dust.fillMoving(harvest.sim.dust(SMOKE.dust));
+			dust.update(camera, 0);
 		}
 		smoke.update(camera, env.season === 'winter' || dd >= 335 || dd <= 60 ? 1 : dd >= 285 || dd <= 110 ? 0.6 * coldHours : 0);
 		plane.updateAfterCamera(camera, flight, t, dt, { rpm, hour: state.hour, night, cockpit: game !== 'menu' && mode === 'cockpit', controls, viewportH: renderer.domElement.height, exposure: renderer.toneMappingExposure });
@@ -1634,7 +1675,7 @@ async function start() {
 		out.sort((a, b) => a - b);
 		return out[n >> 1];
 	};
-	window.__lot = { gpuTime, jumpTo, setEnvironment, get jumpState() { return { jumping, busy }; }, world, shiftOrigin: world ? shiftOrigin : null, birdDots, get minimap() { return minimap; }, people, birds, trains, traffic, audio, precip, renderer, camera, view, atmo, terrain, region, state, post, bench, clouds, frame, plane, chase, forest, roads, buildings, worldShadow, rails, rivers, bridges, details, cityLights, smoke, fireworks, animals, air, boats, transit, get moon() { return moon; }, cockpitCam, setMode, get mode() { return mode; }, menu, get game() { return game; }, get flight() { return flight; } };
+	window.__lot = { gpuTime, jumpTo, setEnvironment, get jumpState() { return { jumping, busy }; }, world, shiftOrigin: world ? shiftOrigin : null, birdDots, get minimap() { return minimap; }, people, birds, trains, traffic, audio, precip, renderer, camera, view, atmo, terrain, region, state, post, bench, clouds, frame, plane, chase, forest, roads, buildings, worldShadow, rails, rivers, bridges, details, cityLights, smoke, fireworks, animals, air, boats, transit, harvest, get moon() { return moon; }, cockpitCam, setMode, get mode() { return mode; }, menu, get game() { return game; }, get flight() { return flight; } };
 }
 
 start().catch((e) => {

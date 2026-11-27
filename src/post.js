@@ -2,11 +2,11 @@
 // powietrzna z fizycznej atmosfery, poranna mgła w dolinach (otwarty świat), gradacja, wygładzanie czasowe TRAA (drgająca kamera + historia klatek),
 // wyostrzenie (RCAS – oddaje detale rozmyte przez TRAA), poświata jasnych świateł (bloom), efekt miniatury
 // (tilt-shift), opady i błyskawice (osobna scena, po wygładzaniu) i na końcu tone mapping.
-import { RenderPipeline, TempNode, NodeUpdateType, Color, Matrix4 } from 'three/webgpu';
-import { pass, mrt, output, velocity, Fn, uv, vec3, vec4, If, normalize, uniform, getViewPosition, luminance, mix, max, float, select, exp, length, abs, clamp, smoothstep, acos, dot, fract, vec2, time, convertToTexture } from 'three/tsl';
+import { RenderPipeline, TempNode, NodeUpdateType, Color, Matrix4, Vector2, Vector3, Vector4 } from 'three/webgpu';
+import { pass, mrt, output, velocity, Fn, uv, vec3, vec4, If, normalize, uniform, getViewPosition, luminance, mix, max, float, select, exp, length, abs, clamp, smoothstep, acos, dot, fract, vec2, time, convertToTexture, step, floor, min, screenSize } from 'three/tsl';
 import { RELIEF } from './world/reliefshade.js';
 import { worldOffset } from './gfx/ground.js';
-import { valueNoise } from './gfx/noise.js';
+import { valueNoise, hash12, hash22 } from './gfx/noise.js';
 import { traa } from 'three/addons/tsl/display/TRAANode.js';
 import { bloom } from 'three/addons/tsl/display/BloomNode.js';
 import { sharpen } from 'three/addons/tsl/display/SharpenNode.js';
@@ -45,6 +45,8 @@ export function createPost(renderer, scene, camera, atmo, clouds, precip = null,
 	const saturation = uniform(1.08);
 	// błysk burzy: rozświetlenie całego obrazu (mocniej nieba i chmur), barwa chłodna
 	const flash = uniform(0);
+	// błysk wewnątrz chmury: kierunek (świat) i jasność – plama światła rozświetlająca chmurę od środka
+	const cloudFlash = uniform(0), cloudFlashDir = uniform(new Vector3(0, 1, 0));
 	// ulewa: szara zasłona deszczu w oddali (w dodatku do zamglenia powietrza)
 	const veil = uniform(0);
 	const veilColor = uniform(new Color(0.3, 0.32, 0.35));
@@ -56,6 +58,9 @@ export function createPost(renderer, scene, camera, atmo, clouds, precip = null,
 	const showers = uniform(0), showerFlash = uniform(0);
 	// złota godzina: cieplejsza i nasycona barwa przy nisko stojącym słońcu (mnożnik RGB)
 	const grade = uniform(new Color(1, 1, 1));
+	// promienie słońca przez prześwity w chmurach 0..1 (zachmurzenie częściowe, słońce nad horyzontem); sunUV – słońce
+	// na ekranie (uv; poza ekranem też – promienie wychodzą zza krawędzi)
+	const rays = uniform(0), raysGain = uniform(0.9), sunUV = uniform(new Vector2(0.5, 0.5)), sunFront = uniform(0);
 
 	/**
 	 * Mgła radiacyjna w obniżeniach terenu (otwarty świat): grunt w punkcie p leży `under` metrów pod poziomem okolicy
@@ -74,7 +79,11 @@ export function createPost(renderer, scene, camera, atmo, clouds, precip = null,
 			// plamy i jęzory mgły (stałe względem Ziemi – worldOffset)
 			const q = p.xz.add(worldOffset);
 			const patch = valueNoise(q.div(900)).mul(0.6).add(valueNoise(q.div(260)).mul(0.4));
-			const thick = smoothstep(0, 18, under).mul(clamp(under, 0, 120)).mul(smoothstep(0.25, 0.65, patch)).mul(inside).mul(fog);
+			// nad wodą (kanał R = −1) i łąkami przy niej – cienka warstwa także na płaskich nizinach, gdzie nie ma dolin
+			const wetAt = (dx, dz) => clamp(R.coarse.sample(p.xz.add(vec2(dx, dz)).div(R.coarseSize)).level(0).r.negate(), 0, 1);
+			const wet = max(clamp(c.r.negate(), 0, 1), wetAt(160, 0).add(wetAt(-160, 0)).add(wetAt(0, 160)).add(wetAt(0, -160)).mul(0.3));
+			const valley = smoothstep(0, 18, under).mul(clamp(under, 0, 120));
+			const thick = max(valley, wet.mul(14)).mul(smoothstep(0.25, 0.65, patch)).mul(inside).mul(fog);
 			const od = thick.div(max(dir.y.negate(), 0.07)).mul(0.03);
 			const T = exp(od.negate());
 			// mgła jak biała, rozpraszająca powierzchnia w świetle słońca i nieba (bez cieni – warstwa leży nad nimi)
@@ -104,6 +113,25 @@ export function createPost(renderer, scene, camera, atmo, clouds, precip = null,
 		// chmury (pół rozdzielczości, wygładzone czasowo, przycięte głębią sceny): ich światło + tło przez nie
 		const cloud = new CloudStepNode(clouds, clouds.sample(st));
 		out.assign(cloud.rgb.add(out.mul(cloud.a)));
+		// promienie zmierzchowe: wzdłuż odcinka ku słońcu na ekranie – udział nieba bez chmur (prześwity); jasne smugi
+		// tam, gdzie światło przechodzi, ciemniejsze w cieniu chmur
+		If(rays.greaterThan(0.001).and(sunFront.greaterThan(0.001)), () => {
+			const toSun = sunUV.sub(st), acc = float(0).toVar(), cnt = float(0.001).toVar();
+			const jit = fract(dot(st, vec2(12.9898, 78.233)).sin().mul(43758.55)); // przesunięcie próbek – bez pasków
+			for (let k = 0; k < 20; k++) {
+				const q = st.add(toSun.mul(jit.add(k).div(20)));
+				const inside = step(0, q.x).mul(step(q.x, 1)).mul(step(0, q.y)).mul(step(q.y, 1));
+				const sky = step(depth.sample(q).r, 0.0);
+				acc.addAssign(clouds.sample(q).a.mul(sky).mul(inside));
+				cnt.addAssign(inside);
+			}
+			const c = dot(dir, atmo.u.sunDir);
+			const fall = smoothstep(0.55, 1, c).pow(2.5);
+			// światło rozproszone w powietrzu: w smugach cienia chmur słabsze, w prześwitach mocniejsze
+			const k = fall.mul(rays).mul(sunFront).mul(raysGain);
+			// próbki poza ekranem pomijane; gdy słońce daleko za krawędzią – słabiej (mało próbek)
+			out.mulAssign(float(1).add(acc.div(cnt).mul(1.6).sub(0.6).mul(k).mul(smoothstep(2, 8, cnt))));
+		});
 		{
 			const ang = acos(clamp(dot(dir, atmo.u.lightDir.negate()), -1, 1)).mul(180 / Math.PI);
 			// barwa z kąta: fiolet wewnątrz, czerwień na zewnątrz (wtórny – odwrotnie i słabszy)
@@ -132,6 +160,10 @@ export function createPost(renderer, scene, camera, atmo, clouds, precip = null,
 		const far = select(d.lessThanEqual(0.0), float(1), float(1).sub(exp(length(offset).mul(-1 / 2500))));
 		out.assign(mix(out, veilColor, far.mul(veil)));
 		out.addAssign(vec3(0.75, 0.8, 1).mul(flash).mul(mix(float(0.35), float(1), select(d.lessThanEqual(0.0), float(1), cloud.a.oneMinus().mul(0.5).add(0.3)))));
+		{
+			const a = float(1).sub(dot(dir, cloudFlashDir)).div(0.012);
+			out.addAssign(vec3(0.75, 0.8, 1).mul(cloudFlash).mul(exp(a.negate())).mul(cloud.a.oneMinus().mul(0.85).add(0.15)));
+		}
 		// gradacja: trochę nasycenia (w świetle liniowym, przed tone mappingiem)
 		out.mulAssign(grade);
 		const lum = luminance(out);
@@ -182,6 +214,46 @@ export function createPost(renderer, scene, camera, atmo, clouds, precip = null,
 		const ov = pass(overlay.scene, camera).getTextureNode('output');
 		outNode = vec4(outNode.rgb.mul(float(1).sub(ov.a)).add(ov.rgb), 1);
 	}
+	// szyba kabiny (tylko widok z kabiny): krople deszczu pędzone pędem powietrza ku górze i szron na brzegach zimą;
+	// nie na tablicy przyrządów i ramie (to, co bliżej niż ~2,5 m od oka)
+	const glassRain = uniform(0), glassFrost = uniform(0), glassSpeed = uniform(0);
+	{
+		const base = outNode;
+		outNode = Fn(() => {
+			const st = uv(), c = base.rgb.toVar();
+			If(glassRain.add(glassFrost).greaterThan(0.001), () => {
+				const d = depth.sample(st).r;
+				const near = select(d.lessThanEqual(0.0), float(0), smoothstep(1.8, 2.5, length(getViewPosition(st, d, projInv))).oneMinus());
+				const glass = float(1).sub(near);
+				const aspect = screenSize.x.div(screenSize.y);
+				const p = vec2(st.x.mul(aspect), st.y);
+				const lum = luminance(c);
+				// krople: siatka komórek, kolumny przesuwane w górę z różną prędkością; przy dużej prędkości smugi
+				const drops = float(0).toVar();
+				for (const [cells, seed] of [[18, 0], [31, 7.3]]) {
+					const col = floor(p.x.mul(cells));
+					const speed = glassSpeed.mul(0.004).mul(hash12(vec2(col, seed)).add(0.5));
+					const g = vec2(p.x.mul(cells), p.y.mul(cells).add(time.mul(speed).mul(cells)));
+					const cell = floor(g), f = fract(g).sub(0.5);
+					const h = hash12(cell.add(seed)), on = step(h, glassRain.mul(0.55));
+					const ctr = hash22(cell.add(seed + 3)).sub(0.5).mul(0.5);
+					const stretch = float(1).add(glassSpeed.mul(0.03));
+					const q = vec2(f.x.sub(ctr.x), f.y.sub(ctr.y).div(stretch));
+					const r = mix(float(0.12), float(0.3), hash12(cell.add(seed + 9)));
+					drops.assign(max(drops, smoothstep(r, r.mul(0.6), length(q)).mul(on)));
+				}
+				// kropla: ciemniejsza (załamuje ciemniejszy dół obrazu) z jasnym brzegiem od nieba
+				const dm = drops.mul(glass);
+				c.assign(mix(c, c.mul(0.7).add(vec3(lum).mul(0.35)), dm.mul(0.8)));
+				// szron: od brzegów ekranu, w kryształkach
+				const e = min(min(st.x, float(1).sub(st.x)).mul(aspect), min(st.y, float(1).sub(st.y)));
+				const crystal = valueNoise(p.mul(90)).mul(0.5).add(valueNoise(p.mul(23)).mul(0.5));
+				const fr = smoothstep(0, glassFrost.mul(0.32).add(0.06), e.add(crystal.sub(0.5).mul(0.16))).oneMinus().mul(glassFrost).mul(glass);
+				c.assign(mix(c, vec3(lum.mul(1.9)).mul(crystal.mul(0.6).add(0.7)).mul(vec3(0.92, 0.96, 1.05)), fr.mul(0.8)));
+			});
+			return vec4(c, 1);
+		})();
+	}
 	pipeline.outputNode = outNode;
 	/**
 	 * Historia wygładzania od nowa (z bieżącej klatki) – po przesunięciu początku układu otwartego świata wektory ruchu
@@ -195,12 +267,16 @@ export function createPost(renderer, scene, camera, atmo, clouds, precip = null,
 		if (sh !== undefined) sharpness.value = 2 - 2 * sh;
 	};
 	return {
-		pipeline, scenePass, saturation, flash, veil, veilColor, fog, rainbow, showers, showerFlash, grade, tiltShift: ts, resetHistory, setLook,
+		pipeline, scenePass, glassRain, glassFrost, glassSpeed, saturation, flash, cloudFlash, cloudFlashDir, veil, veilColor, fog, rainbow, rays, raysGain, showers, showerFlash, grade, tiltShift: ts, resetHistory, setLook,
 		render: () => {
 			exposure.value = renderer.toneMappingExposure;
 			camera.updateMatrixWorld();
 			const cur = new Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
 			prevVP.value.copy(lastVP ?? cur);
+			// słońce na ekranie (kierunek – punkt w nieskończoności)
+			const sd = atmo.u.sunDir.value, v = new Vector4(sd.x, sd.y, sd.z, 0).applyMatrix4(cur);
+			sunFront.value = v.w > 0 ? 1 : 0;
+			if (v.w > 0) sunUV.value.set(v.x / v.w * 0.5 + 0.5, 0.5 - v.y / v.w * 0.5);
 			pipeline.render();
 			lastVP = cur;
 		},

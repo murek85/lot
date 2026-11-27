@@ -20,7 +20,10 @@ const KINDS = {
 	[SMOKE.chimney]: { puffs: 24, life: 70, rise: 90, grow: 14, alpha: 0.6, col: [0.5, 0.49, 0.47], reach: 45000 },
 	[SMOKE.steam]: { puffs: 24, life: 45, rise: 220, grow: 4.5, alpha: 0.9, col: [0.95, 0.95, 0.96], reach: 60000 },
 	[SMOKE.house]: { puffs: 16, life: 24, rise: 24, grow: 8, alpha: 0.95, col: [0.2, 0.2, 0.21], reach: 2500 },
+	// kurz za kombajnem i traktorem (src/traffic/harvest.js): nisko, szybko się rozwiewa; źródło jedzie (kierunek w par.w)
+	[SMOKE.dust]: { puffs: 18, life: 14, rise: 7, grow: 7, alpha: 0.45, col: [0.55, 0.47, 0.36], reach: 7000 },
 };
+const DUST_SPEED = 2; // m/s – kłęby zostają w miejscu, źródło odjeżdża
 
 export class SmokeSet {
 	constructor(atmo, pixelAngle, cap = 80000) {
@@ -45,8 +48,9 @@ export class SmokeSet {
 		const m = new SpriteNodeMaterial({ transparent: true, depthWrite: false, depthTest: false, blending: NormalBlending });
 		const S = instancedBufferAttribute(this.src), Pr = instancedBufferAttribute(this.par);
 		const kind = Pr.x, seed = Pr.z;
-		const isSteam = kind.equal(SMOKE.steam), isHouse = kind.equal(SMOKE.house);
-		const k = (f) => select(isSteam, float(KINDS[SMOKE.steam][f]), select(isHouse, float(KINDS[SMOKE.house][f]), float(KINDS[SMOKE.chimney][f])));
+		const isSteam = kind.equal(SMOKE.steam), isHouse = kind.equal(SMOKE.house), isDust = kind.equal(SMOKE.dust);
+		const pick = (f, mk) => select(isSteam, mk(KINDS[SMOKE.steam][f]), select(isHouse, mk(KINDS[SMOKE.house][f]), select(isDust, mk(KINDS[SMOKE.dust][f]), mk(KINDS[SMOKE.chimney][f]))));
+		const k = (f) => pick(f, float);
 		const life = k('life').mul(mix(float(0.85), float(1.15), seed));
 		const age = fract(time.div(life).add(Pr.y).add(seed.mul(7.31)));
 		// wiatr (m/s): przy ciszy lekki dryf w losową stronę; silny wiatr kładzie smugę
@@ -58,7 +62,8 @@ export class SmokeSet {
 		// zawirowania w poprzek wiatru, rosnące z wiekiem
 		const wob = sin(t.mul(0.35).add(seed.mul(60))).mul(r).mul(0.5);
 		const side = vec2(w.y.negate(), w.x).div(max(ws, 0.1));
-		const off = w.mul(t).add(side.mul(wob));
+		const drive = vec2(sin(Pr.w), cos(Pr.w).negate()).mul(select(isDust, float(DUST_SPEED), float(0)));
+		const off = w.mul(t).add(side.mul(wob)).sub(drive.mul(t));
 		const world = onGround(vec3(S.x.add(off.x), S.y.add(rise).add(r.mul(0.5)), S.z.add(off.y)), this.camXZ);
 		m.positionNode = world;
 		m.scaleNode = vec2(r.mul(2), r.mul(2));
@@ -76,7 +81,7 @@ export class SmokeSet {
 		const vSun = varying(this.atmo.sunLight(world.y).mul(smoothstep(-0.04, 0.04, sun.y)).mul(0.6), 'vSmkSun'); // kłąb rozprasza światło ze wszystkich stron – bez cosinusa
 		const air = this.atmo.aerial(cameraPosition.y, world.sub(cameraPosition));
 		const vIns = varying(air.inscatter, 'vSmkIns'), vT = varying(air.transmittance, 'vSmkT');
-		const vCol = varying(select(isSteam, vec3(...KINDS[SMOKE.steam].col), select(isHouse, vec3(...KINDS[SMOKE.house].col), vec3(...KINDS[SMOKE.chimney].col))), 'vSmkCol');
+		const vCol = varying(pick('col', (c) => vec3(...c)), 'vSmkCol');
 		m.colorNode = Fn(() => {
 			const d = depthNode.sample(screenUV).r;
 			const sceneZ = getViewPosition(screenUV, d, projInv).z;
@@ -93,6 +98,25 @@ export class SmokeSet {
 		this.sprite.count = 0;
 		this.sprite.frustumCulled = false;
 		scene.add(this.sprite);
+	}
+
+	/** Ruchome źródła kurzu [x, y, z, rodzaj, promień, kierunek] co 6 – przepisywane co klatkę (osobny, mały zestaw). */
+	fillMoving(list) {
+		if (!this.sprite) return;
+		const Sa = this.src.array, Pa = this.par.array;
+		let n = 0;
+		for (let i = 0; i < list.length; i += 6) {
+			const K = KINDS[list[i + 3]];
+			if (n + K.puffs > this.cap) break;
+			const seed = (i * 0.618) % 1;
+			for (let p = 0; p < K.puffs; p++, n++) {
+				Sa[n * 4] = list[i]; Sa[n * 4 + 1] = list[i + 1]; Sa[n * 4 + 2] = list[i + 2]; Sa[n * 4 + 3] = list[i + 4];
+				Pa[n * 4] = list[i + 3]; Pa[n * 4 + 1] = p / K.puffs; Pa[n * 4 + 2] = seed; Pa[n * 4 + 3] = list[i + 5];
+			}
+		}
+		this.sprite.count = n;
+		this.sprite.visible = n > 0;
+		this.src.needsUpdate = this.par.needsUpdate = true;
 	}
 
 	/**

@@ -5,7 +5,7 @@
 import { RenderTarget, HalfFloatType, LinearFilter, ClampToEdgeWrapping, NodeMaterial, QuadMesh, Vector3, Matrix3 } from 'three/webgpu';
 import {
 	Fn, float, vec2, vec3, vec4, uniform, uv, texture, Loop, If, exp, sqrt, max, min, clamp, abs, dot, normalize, length,
-	cos, sin, acos, asin, pow, select, int, floor, fract, cross, smoothstep, time, mx_fractal_noise_float,
+	cos, sin, acos, asin, pow, select, int, floor, fract, cross, smoothstep, time, mx_fractal_noise_float, step,
 } from 'three/tsl';
 import { hash12, hash22 } from '../gfx/noise.js';
 import { ATMOSPHERE } from './model.js';
@@ -53,6 +53,9 @@ export class Atmosphere {
 			moonT2: uniform(new Vector3(0, 1, 0)),
 			skyToEq: uniform(new Matrix3()), // obrót sfery niebieskiej: kierunek w scenie → układ równikowy
 			pixelAngle: uniform(0.0005), // kątowa wielkość piksela (gwiazdy jako punkty)
+			// spadająca gwiazda: początek i koniec toru (kierunki), postęp 0..1 (poza – brak), jasność
+			meteorA: uniform(new Vector3(0, 1, 0)), meteorB: uniform(new Vector3(0, 1, 0)), meteorT: uniform(-1), meteorE: uniform(0),
+			aurora: uniform(0), // zorza nad północnym horyzontem 0..1 (rzadko, w pogodne noce)
 			sunRadius: uniform(a.sunAngularRadius),
 			viewH: uniform(a.groundRadius + 1), // km od środka Ziemi
 			aerial: uniform(a.aerialScale), // siła perspektywy powietrznej przy ziemi (1 = fizycznie)
@@ -91,6 +94,29 @@ export class Atmosphere {
 		this.u.lightE.value.copy(lightE);
 		this.u.skyToEq.value.copy(skyToEq);
 		this.u.pixelAngle.value = pixelAngle;
+	}
+
+	/**
+	 * Spadające gwiazdy i zorza: dark 0..1 – ciemność nieba (noc, bez chmur), day – dzień roku. Średnio co ~40 s
+	 * meteor (w sierpniu – Perseidy – kilka razy częściej); zorza w ~4% nocy (los z dnia), jesienią i zimą częściej.
+	 */
+	nightExtras(dt, dark, day) {
+		const U = this.u, m = (this.meteor ??= { t: -1, dur: 1 });
+		const rate = (day >= 216 && day <= 227 ? 5 : 1) / 40;
+		if (m.t < 0 && dark > 0.5 && Math.random() < dt * rate) {
+			const az = Math.random() * Math.PI * 2, el = 0.5 + Math.random() * 0.7, len = 0.12 + Math.random() * 0.2;
+			const dirA = (a, e) => [Math.sin(a) * Math.cos(e), Math.sin(e), -Math.cos(a) * Math.cos(e)];
+			const turn = Math.random() * Math.PI * 2;
+			U.meteorA.value.set(...dirA(az, el));
+			U.meteorB.value.set(...dirA(az + Math.cos(turn) * len, Math.max(0.15, el + Math.sin(turn) * len - 0.1)));
+			U.meteorE.value = 1.5 + Math.random() * 3;
+			m.t = 0; m.dur = 0.4 + Math.random() * 0.6;
+		}
+		if (m.t >= 0) { m.t += dt / m.dur; if (m.t > 1.3) m.t = -1; }
+		U.meteorT.value = m.t;
+		const h = Math.abs(Math.sin(day * 91.7 + 3.1) * 43758.5) % 1;
+		const odds = day > 260 || day < 80 ? 0.07 : 0.02;
+		U.aurora.value = h < odds ? dark * (0.4 + (h / odds) * 0.6) : 0;
 	}
 
 	/** sunDir – kierunek do słońca (świat, y w górę); cameraY – wysokość kamery n.p.m. w metrach. */
@@ -392,7 +418,26 @@ export class Atmosphere {
 			const albedo = float(0.12).mul(smoothstep(-0.25, 0.3, maria).mul(0.6).add(0.45));
 			// jasność nieco obniżona (×0,7) względem fizycznej – przy nocnej ekspozycji tarcza nie przepala się i widać morza
 			const moon = vec3(1, 0.97, 0.92).mul(albedo.mul(U.sunE).div(PI).mul(lit.add(0.004))).mul(disk).mul(0.7);
-			stars = stars.add(milky).mul(float(1).sub(disk));
+			// spadająca gwiazda: jasna głowa i gasnący ogon wzdłuż toru A→B (w trzech wymiarach – małe kąty)
+			const mt = U.meteorT, mh = normalize(U.meteorA.add(U.meteorB.sub(U.meteorA).mul(clamp(mt, 0, 1))));
+			const mtl = normalize(U.meteorA.add(U.meteorB.sub(U.meteorA).mul(clamp(mt.sub(0.3), 0, 1))));
+			const seg = mh.sub(mtl), sl = max(dot(seg, seg), 1e-9);
+			const along = clamp(dot(dir.sub(mtl), seg).div(sl), 0, 1);
+			const md2 = length(dir.sub(mtl.add(seg.mul(along))));
+			const mw = U.pixelAngle.mul(1.3);
+			const meteor = vec3(0.85, 0.92, 1).mul(exp(md2.mul(md2).div(mw.mul(mw)).negate()).mul(along.mul(along)).mul(U.meteorE))
+				.mul(step(0, mt).mul(step(mt, 1.3)));
+			// zorza: zasłony nad północą (−z), zielone u dołu, czerwonawe u góry, pionowe promienie falujące w czasie
+			const az = dir.x.div(max(length(vec2(dir.x, dir.z)), 1e-4));
+			const north = smoothstep(0.1, 0.7, dir.z.negate().div(max(length(vec2(dir.x, dir.z)), 1e-4)));
+			const el = dir.y;
+			const wave = mx_fractal_noise_float(vec3(az.mul(3), time.mul(0.03), 0.5), 3, 2, 0.5);
+			const base = float(0.06).add(wave.mul(0.05));
+			const curtain = smoothstep(0, 0.04, el.sub(base)).mul(exp(el.sub(base).div(0.13).negate()));
+			const raysA = mx_fractal_noise_float(vec3(az.mul(40), time.mul(0.15), 2.3), 2, 2, 0.5).mul(0.5).add(0.6).max(0);
+			const hue = mix3(vec3(0.15, 1, 0.35), vec3(0.9, 0.2, 0.45), smoothstep(0.08, 0.3, el.sub(base)));
+			const aurora = hue.mul(curtain.mul(raysA).mul(north).mul(U.aurora).mul(0.03));
+			stars = stars.add(milky).add(meteor).add(aurora).mul(float(1).sub(disk));
 			return stars.add(moon).mul(T);
 		};
 
